@@ -1,0 +1,22 @@
+﻿# Keil MDK build outputs & user files
+Objects/
+Listings/
+DebugConfig/
+RTE/
+*.uvguix.*
+*.uvoptx
+*.build_log.htm
+*.crf
+*.d
+*.o
+*.axf
+*.hex
+*.bin
+*.htm
+*.lnp
+*.map
+*.lst
+*.dep
+*.sfr
+*.dbgconf
+JLinkLog.txt
