@@ -26,7 +26,7 @@ int main(void)
                 USART1_SendString(LED_IsOn() ? "OK: LED ON\r\n" : "OK: LED OFF\r\n");
             } else {
                 /* 其他字符原样回显，用来验证双向收发正常 */
-                USART1_SendString(rx_byte);
+                USART1_SendByte(rx_byte);
             }
         }
     }
