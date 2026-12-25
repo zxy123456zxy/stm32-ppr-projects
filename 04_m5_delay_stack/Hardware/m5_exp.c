@@ -1,20 +1,45 @@
+/**
+ * @file    m5_exp.c
+ * @brief   M5 里程碑 FreeRTOS 延时铁律对照与 Cortex-M3 双堆栈（MSP/PSP）验证实验实现。
+ * @details
+ * - 模块职责：实现 M5 实验状态管理、反例忙等延时 M5_BusyDelayMs()、Cortex-M3 内核寄存器抓拍
+ *   M5_CaptureStackInfo()、中断态抓拍 M5_RecordIsrStackFromISR() 与串口对照报告打印。
+ * - 硬件资源：访问 Cortex-M3 核心寄存器（MSP/PSP/CONTROL）与 SCB->ICSR(VECTACTIVE)，经 USART1 输出文本。
+ * - 依赖模块：m5_exp.h、usart1.h、stddef.h、CMSIS Cortex-M3 内联接口与 NVIC 驱动。
+ * - 并发与上下文：
+ *   - s_delay_mode 由 vCmdTask（EXP GOOD/EXP BAD）与 vM5StressTask（进入忙等前自动切回 GOOD）读写；
+ *   - s_stress_runs 由 vM5StressTask 单一递增、vCmdTask 只读打印；
+ *   - s_isr_stack 与 s_isr_stack_valid 由 USART1_IRQHandler 写入，任务态 M5_PrintStackReport()
+ *     在临时屏蔽 USART1_IRQn 的临界区内原子拷贝，防止多字节结构体读取过程中被中断撕裂。
+ */
+
 #include "m5_exp.h"
 #include "usart1.h"
 #include <stddef.h>
 
-/* 72MHz下volatile空循环1次约9个时钟周期，8000次约等于1ms */
+/* 72MHz 主频下每毫秒约需的 volatile 空循环次数（单位：次/ms，约 9 周期/次，8000 次约 1ms）。 */
 #define M5_BUSY_LOOPS_PER_MS  8000u
 
-/* 实验模式、高优任务运行轮数、以及最近一次在USART1中断里拍下的堆栈快照 */
+/* 延时对照实验模式开关（M5_MODE_GOOD / M5_MODE_BAD_ONCE）；M5_Init 置 GOOD，
+ * vCmdTask 响应 EXP GOOD/BAD 写入，vM5StressTask 消费 BAD_ONCE 时立即切回 GOOD 实现单次自动恢复。 */
 static volatile M5_DelayMode_t s_delay_mode = M5_MODE_GOOD;
+/* 高优实验任务（vM5StressTask）累计调度循环次数；M5_Init 清零，vM5StressTask 每轮递增，报告接口只读。 */
 static volatile uint32_t s_stress_runs = 0u;
+/* 最近一次在 USART1_IRQHandler 中抓拍的 Handler 态双堆栈快照；ISR 写，任务态关 USART1_IRQn 保护后拷贝。 */
 static M5_StackInfo_t s_isr_stack;
+/* 中断快照有效标志（0=尚未捕获过中断快照，1=s_isr_stack 有效）；M5_Init 清 0，ISR 抓拍后置 1，关中断下读取。 */
 static volatile uint8_t s_isr_stack_valid = 0u;
 
-/* 将32位无符号整数按"0xXXXXXXXX"格式通过串口输出，避免引入printf占用大栈 */
+/**
+ * @brief 将 32 位无符号整数格式化为固定 8 位十六进制 "0xXXXXXXXX" 并经 USART1 发送。
+ * @param val 待输出的 32 位寄存器或地址值。
+ * @note  不引入 printf/snprintf，避免占用大任务栈，便于 128~256 word 小栈任务安全输出地址。
+ */
 static void m5_send_hex32(uint32_t val)
 {
+    /* 十六进制大写查找表（只读常量，覆盖半字节值 0x0~0xF）。 */
     static const char hex_digits[] = "0123456789ABCDEF";
+    /* 固定 10 字符十六进制输出缓冲（11 字节含 '\0'，格式 "0xXXXXXXXX"）。 */
     char buf[11];
     int i;
 
@@ -28,7 +53,11 @@ static void m5_send_hex32(uint32_t val)
     USART1_SendString(buf);
 }
 
-/* 打印单条堆栈快照行，便于任务态与中断态上下直接对比 */
+/**
+ * @brief 按统一对齐格式打印单条双堆栈快照（SP/MSP/PSP/CTRL/VECT），便于任务态与中断态上下对照。
+ * @param label 上下文标签（如任务名 "CmdTask" 或 "USART1_ISR"）。
+ * @param info  指向待打印快照结构体的只读指针。
+ */
 static void m5_print_one_snapshot(const char *label, const M5_StackInfo_t *info)
 {
     USART1_SendString("  [");
@@ -53,23 +82,37 @@ void M5_Init(void)
     s_isr_stack_valid = 0u;
 }
 
+/*
+ * 故意制造的现象：在最高优先级 P4 任务（vM5StressTask）切入 M5_MODE_BAD_ONCE 时调用本函数约 3000ms，
+ * 通过纯 CPU 空转死等拒绝让出调度权，使所有低优先级任务（Cmd/OLED/Heartbeat/Idle）完全饥饿，
+ * 用以直观反证 FreeRTOS 任务内必须使用 vTaskDelay() 等阻塞延时而非空循环忙等。
+ */
 void M5_BusyDelayMs(uint32_t ms)
 {
+    /* 单毫秒内层空转倒计数（单位：循环次数），初值 M5_BUSY_LOOPS_PER_MS(8000)，volatile 防编译器优化消除。 */
     volatile uint32_t inner;
 
     while (ms > 0u) {
         for (inner = M5_BUSY_LOOPS_PER_MS; inner > 0u; inner--) {
-            /* 原地空转消耗CPU，故意不让出调度权 */
+            /* 原地空转消耗 CPU，故意不触发阻塞或任务切换。 */
         }
         ms--;
     }
 }
 
+/*
+ * 实现流程：瞬时读取 Cortex-M3 的 MSP、PSP、CONTROL 与 SCB->ICSR.VECTACTIVE →
+ * 写入快照结构体 → 按 Cortex-M3 硬件规则判定当前实际生效栈（仅线程模式且 CONTROL.SPSEL=1 用 PSP，否则一律用 MSP）。
+ */
 void M5_CaptureStackInfo(M5_StackInfo_t *out)
 {
+    /* 当前主堆栈指针寄存器 MSP 快照值。 */
     uint32_t msp;
+    /* 当前进程堆栈指针寄存器 PSP 快照值。 */
     uint32_t psp;
+    /* 当前 CONTROL 寄存器快照值（bit1 为 SPSEL）。 */
     uint32_t control;
+    /* 当前 SCB->ICSR.VECTACTIVE 异常号（0=线程/任务态，非 0=异常/中断 Handler 态）。 */
     uint32_t vect_active;
 
     if (out == NULL) {
@@ -86,7 +129,8 @@ void M5_CaptureStackInfo(M5_StackInfo_t *out)
     out->control = control;
     out->vect_active = vect_active;
 
-    /* 仅当处于线程模式(vect_active==0)且CONTROL.SPSEL(bit1)==1时，CPU才使用PSP */
+    /* Cortex-M3 架构规则：仅线程模式（vect_active==0）且 CONTROL.SPSEL(bit1)==1 时使用 PSP；
+     * 一旦进入任意异常/中断 Handler 模式（vect_active!=0），硬件无条件切换为 MSP。 */
     if (vect_active == 0u && (control & 0x02u) != 0u) {
         out->using_psp = 1u;
     } else {
@@ -120,17 +164,27 @@ void M5_RecordIsrStackFromISR(void)
     s_isr_stack_valid = 1u;
 }
 
+/*
+ * 实现流程（输入：当前任务名标签 → 输出：经 USART1 打印的任务态 vs 中断态双堆栈对照报告）：
+ * 1. 在当前任务态调用 M5_CaptureStackInfo() 抓拍 task_info；
+ * 2. 短暂屏蔽 USART1_IRQn 进入临界区，安全拷贝 s_isr_stack_valid 与 s_isr_stack 至本地副本；
+ * 3. 打印实验运行轮数、当前模式以及上下对齐的两条快照（任务态预期 SP=PSP/VECT=0，中断态预期 SP=MSP/VECT!=0）。
+ */
 void M5_PrintStackReport(const char *task_tag)
 {
+    /* 当前任务态线程模式下现场抓拍的双堆栈快照。 */
     M5_StackInfo_t task_info;
+    /* 从共享静态区 s_isr_stack 关中断原子拷贝得到的最近一次中断态快照本地副本。 */
     M5_StackInfo_t isr_copy;
+    /* 临界区内读出的中断快照有效标志副本（1=已捕获有效中断快照，0=尚未捕获）。 */
     uint8_t has_isr;
+    /* 打印任务行使用的标签字符串，入参为 NULL 时回退为默认 "TASK"。 */
     const char *tag = (task_tag != NULL) ? task_tag : "TASK";
 
-    /* 1.先在当前任务态抓拍一次 */
+    /* 1. 先在当前任务态（线程模式）抓拍一次双堆栈与 CONTROL/VECTACTIVE 快照。 */
     M5_CaptureStackInfo(&task_info);
 
-    /* 2.短暂屏蔽USART1中断，安全拷贝最近一次中断态快照，防拷贝到一半被改写 */
+    /* 2. 临界区：短暂屏蔽 USART1_IRQn，保护多字结构体 s_isr_stack 拷贝，避免与中断写入交错撕裂。 */
     NVIC_DisableIRQ(USART1_IRQn);
     has_isr = s_isr_stack_valid;
     if (has_isr != 0u) {

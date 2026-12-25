@@ -1,3 +1,18 @@
+/**
+ * @file    cmd_parser.c
+ * @brief   M4 里程碑 FreeRTOS 多任务命令解析、心跳步进与 OLED 队列投递实现。
+ * @details
+ * - 模块职责：解析并执行串口命令（HELP/LED/HB/SHOW/CLEAR/INFO），维护有效命令计数、正文缓存
+ *   与心跳使能开关，通过 OledMsg_t 队列向 vOledTask 异步投递刷屏快照，并实现心跳周期步进。
+ * - 硬件资源：间接通过 led（PC13 低电平点亮）与 usart1（PA9/PA10）交互；不直接访问 I2C2，
+ *   所有 OLED 刷屏请求通过 s_oled_queue 交由 vOledTask 独占执行。
+ * - 依赖模块：cmd_parser.h、led.h、usart1.h、oled.h、FreeRTOS task.h、stddef.h。
+ * - 并发与上下文：
+ *   - s_cmd_count 与 s_display_text 由 vCmdTask 单一写入；vHeartbeatTask 在 Cmd_HeartbeatStep()
+ *     临界区内只读 s_cmd_count 与 s_heartbeat_en 并翻转 LED、拍 OledMsg_t 快照，退出临界区后发队列。
+ *   - 队列投递全部采用超时 0 的非阻塞 xQueueSend()，队列满时静默丢弃以防阻塞命令或心跳任务。
+ */
+
 #include "cmd_parser.h"
 #include "led.h"
 #include "usart1.h"
@@ -5,12 +20,21 @@
 #include "task.h"
 #include <stddef.h>
 
-/* 模块私有状态：有效命令数、上次SHOW保存的文本、心跳开关、OLED刷新队列句柄 */
+/* 累计成功执行的有效命令次数（含 INFO）；Cmd_Init 清零，vCmdTask 递增，vHeartbeatTask 在临界区内只读拍快照。 */
 static uint32_t s_cmd_count = 0u;
+/* OLED 正文内容缓存（容量 48 字节含 '\0'，有效正文最多 47 字节）；仅 vCmdTask 写（SHOW/CLEAR），投递队列时值拷贝。 */
 static char s_display_text[CMD_TEXT_MAX];
+/* 心跳闪烁总开关（1=开启自动闪烁，0=暂停手动控灯）；Cmd_Init 置 1，vCmdTask 写（LED/HB 命令），
+ * vHeartbeatTask 在 taskENTER_CRITICAL() 临界区内读取判定，防与手动控灯交错。 */
 static volatile uint8_t s_heartbeat_en = 1u;
+/* OLED 刷新消息队列句柄（元素类型 OledMsg_t）；初始化时由 Cmd_BindOledQueue 绑定，生产者仅读该句柄入队。 */
 static QueueHandle_t s_oled_queue = NULL;
 
+/**
+ * @brief 将 ASCII 小写字母（'a'~'z'）转换为大写字母，其余字符原样返回。
+ * @param ch 待转换的单个字符。
+ * @return 转换后的字符。
+ */
 static char cmd_to_upper(char ch)
 {
     if (ch >= 'a' && ch <= 'z') {
@@ -19,12 +43,24 @@ static char cmd_to_upper(char ch)
     return ch;
 }
 
+/**
+ * @brief 判断字符是否为空白分隔符（空格或水平制表符 Tab）。
+ * @param ch 待检测字符。
+ * @retval 1 为空格 ' ' 或 '\t'。
+ * @retval 0 其他字符。
+ */
 static uint8_t cmd_is_space(char ch)
 {
     return (ch == ' ' || ch == '\t') ? 1u : 0u;
 }
 
-/* 按源长度和目标容量共同限制复制长度，始终给'\0'结束符留一个位置 */
+/**
+ * @brief 按目标容量与源长度双重上界复制字符串，并始终在末尾补 '\0'。
+ * @param[out] dst     目标缓冲区首地址（为 NULL 时直接返回）。
+ * @param      dst_cap 目标总容量（单位：字节，含 '\0'；为 0 时直接返回）。
+ * @param      src     源数据首地址（遇 '\0' 提前结束）。
+ * @param      src_len 最多从 src 读取的字节数。
+ */
 static void cmd_copy_bounded(char *dst, uint16_t dst_cap, const char *src, uint16_t src_len)
 {
     uint16_t i = 0u;
@@ -40,7 +76,13 @@ static void cmd_copy_bounded(char *dst, uint16_t dst_cap, const char *src, uint1
     dst[i] = '\0';
 }
 
-/* 忽略英文大小写比较整条命令；两个字符串都到结尾才算相等 */
+/**
+ * @brief 忽略 ASCII 大小写比较两个以 '\0' 结尾的字符串是否完全相等。
+ * @param a 字符串 A 首地址。
+ * @param b 字符串 B 首地址。
+ * @retval 1 两字符串等长且逐字节忽略大小写一致。
+ * @retval 0 不相等。
+ */
 static uint8_t cmd_str_eq_ci(const char *a, const char *b)
 {
     while (*a != '\0' && *b != '\0') {
@@ -53,7 +95,13 @@ static uint8_t cmd_str_eq_ci(const char *a, const char *b)
     return (*a == '\0' && *b == '\0') ? 1u : 0u;
 }
 
-/* 只比较前缀，用来识别后面还跟着正文的SHOW命令 */
+/**
+ * @brief 忽略 ASCII 大小写检查 str 是否以 prefix 作为前缀。
+ * @param str    待检查的完整字符串。
+ * @param prefix 期望匹配的前缀字符串。
+ * @retval 1 str 完整匹配 prefix 前缀。
+ * @retval 0 前缀不匹配或 str 长度不足。
+ */
 static uint8_t cmd_starts_with_ci(const char *str, const char *prefix)
 {
     while (*prefix != '\0') {
@@ -66,6 +114,9 @@ static uint8_t cmd_starts_with_ci(const char *str, const char *prefix)
     return 1u;
 }
 
+/**
+ * @brief 经 USART1 发送 M4 支持的命令清单（含心跳开关 HB ON/OFF）及换行符说明。
+ */
 static void cmd_send_help(void)
 {
     USART1_SendString("Commands (end with \\r\\n or \\n):\r\n");
@@ -93,8 +144,14 @@ void Cmd_BindOledQueue(QueueHandle_t oled_queue)
     s_oled_queue = oled_queue;
 }
 
+/*
+ * 队列投递流程（生产者：vCmdTask / 初始化入口 → 消费者：vOledTask）：
+ * 将当前 LED 状态、命令计数与按需拷贝的正文打包为值拷贝快照 msg，以 0 tick 超时入队；
+ * 队列未绑定或队列满时直接放弃，不阻塞命令处理。
+ */
 void Cmd_PostOledRefresh(uint8_t update_text)
 {
+    /* 待入队的 OLED 状态快照结构体，按值拷贝进入 s_oled_queue。 */
     OledMsg_t msg;
 
     if (s_oled_queue == NULL) {
@@ -110,16 +167,20 @@ void Cmd_PostOledRefresh(uint8_t update_text)
         msg.text[0] = '\0';
     }
 
-    /* 非阻塞投递，避免OLED队列满时拖慢串口命令任务 */
+    /* 非阻塞投递（ticksToWait=0），队列满时丢弃本帧，避免 I2C 刷屏慢反压串口命令任务。 */
     (void)xQueueSend(s_oled_queue, &msg, 0u);
 }
 
 void Cmd_FormatStatusLine(char out[17], uint8_t led_on, uint32_t cmd_count)
 {
     uint8_t i;
+    /* 待格式化的命令计数工作副本，拆位过程中逐次除以 10。 */
     uint32_t cnt = cmd_count;
+    /* 低位在前的十进制数字暂存区（最多 10 位，12 字节留有余量，无需 '\0'）。 */
     char digits[12];
+    /* 已拆出的十进制位数（0~10），拆位时递增，写入 out 时递减。 */
     uint8_t d_len = 0u;
+    /* 计数字段在状态栏中的下一写入列下标（从列下标 12 开始，最多写至下标 15 共 4 位）。 */
     uint8_t pos;
 
     for (i = 0u; i < 16u; i++) {
@@ -161,12 +222,19 @@ void Cmd_FormatStatusLine(char out[17], uint8_t led_on, uint32_t cmd_count)
     }
 }
 
+/*
+ * 心跳步进流程（生产者：vHeartbeatTask → 消费者：vOledTask）：
+ * 1. 进入临界区，原子完成“检查 s_heartbeat_en → 翻转 PC13 → 拍摄 OledMsg_t 快照”；
+ * 2. 退出临界区后，仅当本步确实翻转了 LED 且队列有效时，非阻塞投递状态栏刷新快照。
+ */
 void Cmd_HeartbeatStep(void)
 {
+    /* 心跳翻转后拍下的状态栏刷新快照（仅刷第 1 行，update_text=0）。 */
     OledMsg_t msg;
+    /* 本次步进是否需要入队标志（0=心跳已暂停不发送，1=已完成翻转需投递 msg）。 */
     uint8_t should_send = 0u;
 
-    /* 临界区仅保护检查开关、翻灯与拍快照，绝不在临界区内调用队列API */
+    /* 临界区仅保护检查 s_heartbeat_en、非原子 LED_Toggle() 与拍快照，严禁在临界区内调用队列/阻塞 API。 */
     taskENTER_CRITICAL();
     if (s_heartbeat_en != 0u) {
         LED_Toggle();
@@ -183,18 +251,29 @@ void Cmd_HeartbeatStep(void)
     }
 }
 
+/*
+ * 实现流程（输入：原始命令行 line → 输出：状态更新、OLED 队列快照投递与 USART1 回包）：
+ * 1. 过滤 NULL 与纯空白行，剥离首尾空格/Tab 后有界拷贝到 trimmed；
+ * 2. 大小写无关分派 HELP / LED ON|OFF|TOGGLE（同时暂停心跳）/ HB ON|OFF / CLEAR / INFO / SHOW <text>；
+ * 3. 命中有效命令后递增 s_cmd_count 并投递对应范围的 OledMsg_t 快照，再经 USART1 回包；
+ * 4. SHOW 缺正文或未知命令回 ERR 且不计数、不发队列。
+ */
 void Cmd_ExecuteLine(const char *line)
 {
+    /* 去除首尾空格与 Tab 后的命令行本地副本（容量 64 字节含 '\0'）。 */
     char trimmed[USART1_RX_LINE_MAX];
+    /* 跳过前导空白后指向首个有效字符的指针。 */
     const char *start;
+    /* 指向有效文本末尾之后的开区间指针，用于回退剔除尾部空白。 */
     const char *end;
+    /* 裁剪后有效命令的字节长度（不含 '\0'）。 */
     uint16_t len;
 
     if (line == NULL) {
         return;
     }
 
-    /* 用start和end找到去掉首尾空格、Tab后的区间，再复制到临时数组 */
+    /* 定位去除首尾空格与 Tab 后的 [start, end) 有效区间，再有界拷贝到 trimmed。 */
     start = line;
     while (*start != '\0' && cmd_is_space(*start) != 0u) {
         start++;
@@ -268,6 +347,7 @@ void Cmd_ExecuteLine(const char *line)
     } else if (cmd_str_eq_ci(trimmed, "SHOW") != 0u) {
         USART1_SendString("ERR: USAGE SHOW <text>\r\n");
     } else if (cmd_starts_with_ci(trimmed, "SHOW ") != 0u) {
+        /* SHOW 命令的正文游标，跳过 5 字节 "SHOW " 前缀及多余空白后指向待显示正文首字节。 */
         const char *payload = trimmed + 5;
         while (*payload != '\0' && cmd_is_space(*payload) != 0u) {
             payload++;

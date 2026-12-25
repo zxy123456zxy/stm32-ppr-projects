@@ -1,12 +1,30 @@
+/**
+ * @file    cmd_parser.c
+ * @brief   M2 里程碑串口命令解析与执行实现。
+ * @details
+ * - 模块职责：实现命令行的首尾空白裁剪、大小写无关匹配、命令分派（HELP/LED/SHOW/CLEAR/INFO）、
+ *   有效命令计数、正文缓存及 USART1 应答输出。
+ * - 硬件资源：不直接访问外设寄存器，通过 led 与 usart1 模块间接访问 PC13 与 USART1。
+ * - 依赖模块：cmd_parser.h、led.h、usart1.h、stddef.h。
+ * - 并发与上下文：静态状态 s_cmd_count 与 s_display_text 仅在 M2 主循环单线程读写，无并发竞争；
+ *   含阻塞串口输出，严禁在中断中调用。
+ */
+
 #include "cmd_parser.h"
 #include "led.h"
 #include "usart1.h"
 #include <stddef.h>
 
-/* 模块私有状态：记录有效命令数，以及上次SHOW保存的待显示文本 */
+/* 累计成功执行的有效命令次数（含 INFO 本次查询）；Cmd_Init 清零，Cmd_ExecuteLine 命中有效命令时递增。 */
 static uint32_t s_cmd_count = 0u;
+/* 当前保存的待显示正文缓冲（容量 48 字节含 '\0'，最多 47 字节正文）；SHOW 写入，CLEAR/Cmd_Init 置空。 */
 static char s_display_text[CMD_TEXT_MAX];
 
+/**
+ * @brief 将 ASCII 小写字母（'a'~'z'）转换为对应大写字母，其余字符原样返回。
+ * @param ch 待转换的单个字符。
+ * @return 转换后的字符。
+ */
 static char cmd_to_upper(char ch)
 {
     if (ch >= 'a' && ch <= 'z') {
@@ -15,12 +33,24 @@ static char cmd_to_upper(char ch)
     return ch;
 }
 
+/**
+ * @brief 判断字符是否为空白分隔符（空格或水平制表符 Tab）。
+ * @param ch 待检测字符。
+ * @retval 1 为空格 ' ' 或 '\t'。
+ * @retval 0 其他字符。
+ */
 static uint8_t cmd_is_space(char ch)
 {
     return (ch == ' ' || ch == '\t') ? 1u : 0u;
 }
 
-/* 按源长度和目标容量共同限制复制长度，始终给'\0'结束符留一个位置 */
+/**
+ * @brief 按目标容量与源长度双重上界复制字符串，并始终在末尾补 '\0'。
+ * @param[out] dst     目标缓冲区首地址（为 NULL 时直接返回）。
+ * @param      dst_cap 目标总容量（单位：字节，含 '\0'；为 0 时直接返回）。
+ * @param      src     源数据首地址（遇 '\0' 提前结束）。
+ * @param      src_len 最多从 src 读取的字节数。
+ */
 static void cmd_copy_bounded(char *dst, uint16_t dst_cap, const char *src, uint16_t src_len)
 {
     uint16_t i = 0u;
@@ -36,7 +66,13 @@ static void cmd_copy_bounded(char *dst, uint16_t dst_cap, const char *src, uint1
     dst[i] = '\0';
 }
 
-/* 忽略英文大小写比较整条命令；两个字符串都到结尾才算相等 */
+/**
+ * @brief 忽略 ASCII 大小写比较两个以 '\0' 结尾的字符串是否完全相等。
+ * @param a 字符串 A 首地址。
+ * @param b 字符串 B 首地址。
+ * @retval 1 两字符串等长且逐字节忽略大小写一致。
+ * @retval 0 不相等。
+ */
 static uint8_t cmd_str_eq_ci(const char *a, const char *b)
 {
     while (*a != '\0' && *b != '\0') {
@@ -49,7 +85,13 @@ static uint8_t cmd_str_eq_ci(const char *a, const char *b)
     return (*a == '\0' && *b == '\0') ? 1u : 0u;
 }
 
-/* 只比较前缀，用来识别后面还跟着正文的SHOW命令 */
+/**
+ * @brief 忽略 ASCII 大小写检查 str 是否以 prefix 作为前缀。
+ * @param str    待检查的完整字符串。
+ * @param prefix 期望匹配的前缀字符串。
+ * @retval 1 str 完整匹配 prefix 前缀。
+ * @retval 0 前缀不匹配或 str 长度不足。
+ */
 static uint8_t cmd_starts_with_ci(const char *str, const char *prefix)
 {
     while (*prefix != '\0') {
@@ -62,6 +104,9 @@ static uint8_t cmd_starts_with_ci(const char *str, const char *prefix)
     return 1u;
 }
 
+/**
+ * @brief 经 USART1 发送 M2 支持的完整命令清单及换行符说明。
+ */
 static void cmd_send_help(void)
 {
     USART1_SendString("Commands (end with \\r\\n or \\n):\r\n");
@@ -80,18 +125,28 @@ void Cmd_Init(void)
     s_display_text[0] = '\0';
 }
 
+/*
+ * 实现流程（输入：原始命令行 line → 输出：状态更新与 USART1 回包）：
+ * 1. 过滤 NULL 与纯空白行，剥离首尾空格/Tab 后拷贝到定长缓冲 trimmed；
+ * 2. 按大小写无关方式分派 HELP / LED ON / LED OFF / LED TOGGLE / CLEAR / INFO / SHOW <text>；
+ * 3. 命中有效命令时递增 s_cmd_count、更新 LED/文本并回包；SHOW 缺正文或未知命令回 ERR 且不计数。
+ */
 void Cmd_ExecuteLine(const char *line)
 {
+    /* 去除首尾空格与 Tab 后的命令行本地副本（容量 64 字节含 '\0'）。 */
     char trimmed[USART1_RX_LINE_MAX];
+    /* 扫描跳过前导空白后指向首个有效字符的指针。 */
     const char *start;
+    /* 指向有效文本末尾之后的开区间指针，先找 '\0' 再向左回退剔除尾部空白。 */
     const char *end;
+    /* 裁剪后有效命令的字节长度（不含 '\0'）。 */
     uint16_t len;
 
     if (line == NULL) {
         return;
     }
 
-    /* 用start和end找到去掉首尾空格、Tab后的区间，再复制到临时数组 */
+    /* 定位去除首尾空格与 Tab 后的 [start, end) 有效区间，再有界拷贝到 trimmed。 */
     start = line;
     while (*start != '\0' && cmd_is_space(*start) != 0u) {
         start++;
@@ -127,13 +182,13 @@ void Cmd_ExecuteLine(const char *line)
         s_cmd_count++;
         USART1_SendString(LED_IsOn() ? "OK: LED ON\r\n" : "OK: LED OFF\r\n");
     } else if (cmd_str_eq_ci(trimmed, "CLEAR") != 0u) {
-        /* 首字节写入空字符，后面的旧字节就不会作为字符串读出来 */
+        /* 仅将首字节置 '\0' 即可把缓存视为空串，避免额外清零整段数组。 */
         s_display_text[0] = '\0';
         s_cmd_count++;
         USART1_SendString("OK: CLEAR\r\n");
     } else if (cmd_str_eq_ci(trimmed, "INFO") != 0u) {
         s_cmd_count++;
-        /* INFO先计入本次查询，再报告当前灯状态、计数和保存的文字 */
+        /* INFO 先将本次查询计入 s_cmd_count，再依次回传灯状态、计数与正文。 */
         USART1_SendString("INFO: LED=");
         USART1_SendString(LED_IsOn() ? "ON" : "OFF");
         USART1_SendString(", CMD_CNT=");
@@ -144,7 +199,7 @@ void Cmd_ExecuteLine(const char *line)
     } else if (cmd_str_eq_ci(trimmed, "SHOW") != 0u) {
         USART1_SendString("ERR: USAGE SHOW <text>\r\n");
     } else if (cmd_starts_with_ci(trimmed, "SHOW ") != 0u) {
-        /* 跳过5个字符组成的前缀"SHOW "，再跳过正文前多余的空白 */
+        /* SHOW 命令的正文起始游标，跳过 5 字节 "SHOW " 前缀及后续多余空白后定位正文首字节。 */
         const char *payload = trimmed + 5;
         while (*payload != '\0' && cmd_is_space(*payload) != 0u) {
             payload++;
@@ -152,7 +207,7 @@ void Cmd_ExecuteLine(const char *line)
         if (*payload == '\0') {
             USART1_SendString("ERR: USAGE SHOW <text>\r\n");
         } else {
-            /* 保存一份正文，下次串口收命令覆盖接收缓冲区也不影响它 */
+            /* 独立拷贝正文到模块缓存（上限 47 字节），防止下一次串口收行覆盖 line_buf。 */
             cmd_copy_bounded(s_display_text, (uint16_t)CMD_TEXT_MAX, payload, (uint16_t)(CMD_TEXT_MAX - 1u));
             s_cmd_count++;
             USART1_SendString("OK: SHOW ");
